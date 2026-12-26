@@ -1,5 +1,5 @@
 /* Recipe Nook service worker: lets the app open offline. Bump CACHE when files change. */
-const CACHE = 'recipe-nook-v1';
+const CACHE = 'recipe-nook-v2';
 const FILES = ['./', 'index.html', 'app.js', 'parser.js', 'manifest.webmanifest', 'favicon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', e => {

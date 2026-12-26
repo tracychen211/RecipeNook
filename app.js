@@ -2,7 +2,7 @@
 'use strict';
 
 const APP = 'recipe-nook';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const app = document.getElementById('app');
 
 /* ---------------- settings (small stuff in localStorage) ---------------- */
@@ -10,7 +10,7 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem(APP + ':' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(APP + ':' + k, JSON.stringify(v)); } catch (e) { /* storage blocked */ } }
 };
-const settings = Object.assign({ units: 'as', motion: true, remind: true, view: 'list', tab: 'cooking', fridge: [], lastBackup: 0 }, LS.get('settings', {}));
+const settings = Object.assign({ sort: 'recent', favTop: true, units: 'as', motion: true, remind: true, view: 'list', tab: 'cooking', fridge: [], lastBackup: 0 }, LS.get('settings', {}));
 function saveSettings() { LS.set('settings', settings); }
 function applyMotion() { document.body.classList.toggle('nomotion', !settings.motion); }
 
@@ -82,6 +82,8 @@ const I = {
   heart: on => `<svg aria-hidden="true" width="22" height="22" viewBox="0 0 32 32" fill="${on ? '#B8543C' : '#FFFBF5'}" stroke="#6B4A3A" stroke-width="2.6" stroke-linejoin="round"><path d="M16 27S5 20 5 12.5A5.5 5.5 0 0 1 16 10a5.5 5.5 0 0 1 11 2.5C27 20 16 27 16 27z"/></svg>`,
   edit: ic('<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/>', 20, 2.3),
   chef: '<svg aria-hidden="true" width="26" height="22" viewBox="0 0 32 28" fill="#FFFBF5" stroke="#6B4A3A" stroke-width="2.2" stroke-linejoin="round"><path d="M8 18a6 6 0 0 1 2-11.6A6 6 0 0 1 22 6.4 6 6 0 0 1 24 18z"/><path d="M8 18h16v6H8z"/></svg>',
+  sort: ic('<path d="M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4"/>', 15, 2.8),
+  shelf: ic('<path d="M3 20h18M5 20V10M19 20V10M3 10h18"/><rect x="7" y="4" width="4" height="6" rx="1"/><rect x="13" y="6" width="4" height="4" rx="1"/>', 18, 2.4),
   trash: ic('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>', 18, 2.3),
   mic: ic('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>', 17, 2.5),
   cam: '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="#FFFBF5" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>',
@@ -152,6 +154,7 @@ window.addEventListener('hashchange', () => render());
 function render() {
   const p = parts(), v = p[0] || '';
   const routeKey = location.hash;
+  if (routeKey !== lastRoute) { state.sel = null; state.sheet = null; }
   let html;
   switch (v) {
     case 'add': html = vLibrary(true); break;
@@ -162,6 +165,7 @@ function render() {
     case 'edit': html = vEdit(p[1]); break;
     case 'fridge': html = vFridge(); break;
     case 'settings': html = vSettings(); break;
+    case 'shelf': html = vShelf(); break;
     default: html = vLibrary(false);
   }
   app.innerHTML = html;
@@ -181,22 +185,75 @@ function releaseAwake() { if (wakeLock) { wakeLock.release().catch(() => {}); wa
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && parts()[0] === 'cook') keepAwake(); });
 
 /* ================= LIBRARY ================= */
-const state = { q: '' };
+/* sel: a Set of selected ids while choosing recipes; selCtx: 'lib' or 'shelf'; sheet: 'sort' | 'del' | null */
+const state = { q: '', sel: null, selCtx: 'lib', sheet: null };
+const SORTS = [
+  ['recent', 'Recently added', 'newest first'],
+  ['az', 'A to Z', 'by name'],
+  ['most', 'Most made', 'your go-tos first'],
+  ['lastMade', 'Made recently', 'from your made-it log'],
+  ['stale', 'Not made in a while', 'rediscover old ones'],
+  ['quick', 'Quickest', 'shortest time first']
+];
+const active = () => recipes.filter(r => !r.shelved);
+const shelved = () => recipes.filter(r => r.shelved).sort((a, b) => b.shelved - a.shelved);
+const lastMade = r => (r.log && r.log[0] && r.log[0].date) || '';
+function minutes(r) {
+  const t = String(r.time || '').split('(')[0].toLowerCase();
+  const h = t.match(/(\d+)\s*h/), m = t.match(/(\d+)\s*min/);
+  if (!h && !m) return 1e9;
+  return (h ? +h[1] * 60 : 0) + (m ? +m[1] : 0);
+}
+function sortList(list) {
+  const cmp = {
+    recent: (a, b) => (b.created || 0) - (a.created || 0),
+    az: () => 0,
+    most: (a, b) => madeCount(b) - madeCount(a) || lastMade(b).localeCompare(lastMade(a)),
+    lastMade: (a, b) => lastMade(b).localeCompare(lastMade(a)),
+    stale: (a, b) => { const x = lastMade(a), y = lastMade(b); if (!x || !y) return (!x) - (!y); return x.localeCompare(y); },
+    quick: (a, b) => minutes(a) - minutes(b)
+  }[settings.sort] || ((a, b) => (b.created || 0) - (a.created || 0));
+  return list.sort((a, b) => (settings.favTop !== false ? (b.fav - a.fav) : 0) || cmp(a, b) || String(a.name || '').localeCompare(String(b.name || '')));
+}
 function filtered() {
   const q = state.q.trim().toLowerCase();
-  let list = recipes.slice();
+  let list = active();
   if (q) {
     list = list.filter(r => [r.name, (r.source || {}).who, r.notes, ...(r.ingredients || []).map(i => i.name)].join(' ').toLowerCase().includes(q));
   } else {
     const t = settings.tab;
     list = list.filter(r => t === 'cooking' ? r.section !== 'baking' : t === 'baking' ? r.section === 'baking' : t === 'family' ? (r.source || {}).type === 'family' : r.status === 'try');
   }
-  return list.sort((a, b) => (b.fav - a.fav) || (b.updated - a.updated));
+  return sortList(list);
+}
+const CHECK = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>';
+function pickRow(r, meta) {
+  const on = state.sel.has(r.id);
+  return `<button class="card ritem selable ${on ? 'sel' : ''}" data-act="pick" data-id="${r.id}" aria-pressed="${on}">
+      <span class="ck">${on ? CHECK : ''}</span>
+      ${thumb(r, 'thumb')}
+      <span class="rinfo"><span class="rname">${esc(r.name || 'Untitled')}</span><span class="hint">${esc(meta)}</span></span>
+    </button>`;
+}
+function pickMeta(r) {
+  const n = madeCount(r);
+  return [r.time, n ? 'made ' + n + '×' : 'never made'].filter(Boolean).join(' · ');
 }
 function libItems() {
   const list = filtered();
   if (!recipes.length) return '';
   if (!list.length) return `<p class="hint" style="padding:8px 16px">${state.q ? 'No recipes match that.' : 'Nothing here yet.'}</p>`;
+  if (state.sel) {
+    if (settings.view === 'grid') {
+      return `<div class="rgrid">${list.map(r => { const on = state.sel.has(r.id); return `
+        <button class="gtile ${on ? 'sel' : ''}" data-act="pick" data-id="${r.id}" aria-pressed="${on}">
+          <span class="ck">${on ? CHECK : ''}</span>
+          ${r.photo ? `<img src="${urlFor(r.photo)}" alt="">` : doodle(r, 78)}
+          <span class="gname">${esc(r.name || 'Untitled')}</span>
+        </button>`; }).join('')}</div>`;
+    }
+    return `<div class="rlist">${list.map(r => pickRow(r, pickMeta(r))).join('')}</div>`;
+  }
   if (settings.view === 'grid') {
     return `<div class="rgrid">${list.map(r => `
       <a class="gtile" href="#/r/${r.id}">
@@ -220,10 +277,61 @@ function backupDue() {
   if (!settings.lastBackup) return recipes.length >= 3;
   return Date.now() - settings.lastBackup > 7 * 864e5;
 }
+function selBar() {
+  const n = state.sel.size;
+  const pool = state.selCtx === 'shelf' ? shelved() : filtered();
+  const all = pool.length && pool.every(r => state.sel.has(r.id));
+  return `
+  <header class="selbar">
+    <button class="tbtn" data-act="selCancel">Cancel</button>
+    <h1 aria-live="polite">${n ? n + ' selected' : 'Select recipes'}</h1>
+    <button class="tbtn" data-act="selAll" style="color:var(--salmon)">${all ? 'Select none' : 'Select all'}</button>
+  </header>`;
+}
+function actBar() {
+  const n = state.sel.size;
+  const first = state.selCtx === 'shelf'
+    ? `<button class="btn chunk press" data-act="unshelveSel" style="background:var(--butter)" ${n ? '' : 'disabled'}>Take down</button>`
+    : `<button class="btn chunk press" data-act="shelveSel" style="background:var(--butter)" ${n ? '' : 'disabled'}>${I.shelf} Put on shelf</button>`;
+  return `<div class="actbar">${first}
+    <button class="btn plain chunk press" data-act="askDelete" style="color:var(--pinki)" ${n ? '' : 'disabled'}>${I.trash} Delete</button></div>`;
+}
+function vSortSheet() {
+  return `
+  <button class="sheetbg" data-act="closeSheet" aria-label="Close"></button>
+  <div class="sheet fade" role="dialog" aria-modal="true" aria-labelledby="sortTitle" style="gap:6px">
+    <div class="grab" style="margin-bottom:6px"></div>
+    <h2 id="sortTitle" style="font-size:21px;color:var(--salmon);text-align:center;margin-bottom:6px">Sort by</h2>
+    ${SORTS.map(([k, l, s]) => `<button class="sopt ${settings.sort === k ? 'on' : ''}" data-act="sort" data-v="${k}" aria-pressed="${settings.sort === k}">
+      <span><b>${l}</b><small>${s}</small></span>${settings.sort === k ? CHECK.replace('width="14" height="14"', 'width="20" height="20"') : ''}</button>`).join('')}
+    <label class="switch" style="border-top:2px dashed #EAD9C6;padding-top:6px;margin-top:4px"><span>Favorites always on top</span><input type="checkbox" data-set="favTop" ${settings.favTop !== false ? 'checked' : ''}></label>
+  </div>`;
+}
+function vDeleteSheet() {
+  const list = [...state.sel].map(byId).filter(Boolean);
+  const n = list.length;
+  const word = n === 1 ? 'recipe' : 'recipes';
+  return `
+  <button class="sheetbg" data-act="closeSheet" aria-label="Close"></button>
+  <div class="sheet fade" role="dialog" aria-modal="true" aria-labelledby="delTitle">
+    <div class="grab"></div>
+    <h2 id="delTitle" style="font-size:23px;color:var(--salmon);text-align:center">Delete ${n} ${word}?</h2>
+    <div class="card col" style="padding:10px 14px;gap:4px;font-size:14px;font-weight:700;max-height:30vh;overflow:auto">${list.map(r => `<span>${esc(r.name || 'Untitled')}</span>`).join('')}</div>
+    <p style="font-size:14px;line-height:1.45;color:#6B5444;text-align:center">Gone for good, including photos, memos and made-it notes. Only a backup can bring ${n === 1 ? 'it' : 'them'} back.</p>
+    <button class="btn chunk press" data-act="doDelete" style="background:var(--salmon);color:#FFFBF5">Delete ${n} ${word}</button>
+    ${state.selCtx === 'shelf' ? '' : `<button class="btn chunk press" data-act="shelveSel" style="background:var(--butter)">Put ${n === 1 ? 'it' : 'them'} on the shelf instead</button>`}
+    <button data-act="closeSheet" style="min-height:44px;font-size:14.5px;font-weight:800;color:var(--soft)">Cancel</button>
+  </div>`;
+}
 function vLibrary(sheet) {
   const tabs = [['cooking', 'Cooking'], ['baking', 'Baking'], ['family', 'Family'], ['try', 'To try']];
   const days = settings.lastBackup ? Math.floor((Date.now() - settings.lastBackup) / 864e5) : 0;
+  const selecting = !!state.sel;
+  const nShelf = shelved().length;
+  const sortLabel = (SORTS.find(s => s[0] === settings.sort) || SORTS[0])[1];
+  const n = filtered().length;
   return `
+  ${selecting ? selBar() : `
   <header class="lhead ging">
     <div class="row" style="justify-content:space-between;gap:8px">
       <h1 class="logo">Recipe <span>Nook</span></h1>
@@ -236,20 +344,25 @@ function vLibrary(sheet) {
     <label class="search">${I.search}<span class="sr">Search recipes</span>
       <input id="q" type="search" placeholder="Search recipes or ingredients…" value="${esc(state.q)}" autocomplete="off">
     </label>
-  </header>
+  </header>`}
   <nav class="tabs" aria-label="Recipe sections">
     ${tabs.map(([k, l]) => `<button class="tab ${settings.tab === k && !state.q ? 'on' : ''}" data-act="tab" data-v="${k}" aria-pressed="${settings.tab === k}"><span class="tb">${TAB_ICONS[k]}</span>${l}</button>`).join('')}
   </nav>
-  ${backupDue() ? `<div class="pad" style="margin-top:18px"><a href="#/settings" class="note" style="display:block;text-decoration:none">${settings.lastBackup ? `It's been ${days} days since your last backup.` : 'Your recipes only live on this phone.'} Tap to save a backup.</a></div>` : ''}
+  ${!selecting && backupDue() ? `<div class="pad" style="margin-top:18px"><a href="#/settings" class="note" style="display:block;text-decoration:none">${settings.lastBackup ? `It's been ${days} days since your last backup.` : 'Your recipes only live on this phone.'} Tap to save a backup.</a></div>` : ''}
   ${recipes.length ? `
   <div class="lbar">
-    <span class="hint" id="count">${filtered().length} recipe${filtered().length === 1 ? '' : 's'}</span>
-    <div class="seg" role="group" aria-label="Layout">
-      <button class="${settings.view === 'list' ? 'on' : ''}" data-act="view" data-v="list" aria-pressed="${settings.view === 'list'}">${I.list}List</button>
-      <button class="${settings.view === 'grid' ? 'on' : ''}" data-act="view" data-v="grid" aria-pressed="${settings.view === 'grid'}">${I.grid}Grid</button>
+    <span class="hint" id="count">${n} recipe${n === 1 ? '' : 's'}</span>
+    <div class="row gap6" style="flex-wrap:wrap;justify-content:flex-end">
+      ${selecting ? '' : `<button class="pill sm on" data-act="sortOpen" aria-label="Sort: ${sortLabel}">${I.sort}${sortLabel}</button>
+      <button class="pill sm" data-act="selStart" data-v="lib" style="border-color:var(--line);color:var(--ink);font-weight:800">Select</button>`}
+      <div class="seg" role="group" aria-label="Layout">
+        <button class="${settings.view === 'list' ? 'on' : ''}" data-act="view" data-v="list" aria-pressed="${settings.view === 'list'}" aria-label="List">${I.list}</button>
+        <button class="${settings.view === 'grid' ? 'on' : ''}" data-act="view" data-v="grid" aria-pressed="${settings.view === 'grid'}" aria-label="Grid">${I.grid}</button>
+      </div>
     </div>
   </div>
-  <div id="libItems">${libItems()}</div>` : `
+  <div id="libItems">${libItems()}</div>
+  ${!selecting && nShelf ? `<a class="shelflink" href="#/shelf">${I.shelf} The shelf (${nShelf})</a>` : ''}` : `
   <div class="box col gap12 empty">
     ${doodle('soup', 96)}
     <h2 style="color:var(--salmon)">Your kitchen is empty</h2>
@@ -257,8 +370,57 @@ function vLibrary(sheet) {
     <a class="btn chunk press" href="#/add" style="align-self:stretch">${I.plus} Add your first recipe</a>
     <button class="btn plain press" data-act="samples" style="align-self:stretch;border:2.5px solid var(--line)">Try it with sample recipes</button>
   </div>`}
-  ${sheet ? vAddSheet() : ''}`;
+  ${selecting ? actBar() : ''}
+  ${state.sheet === 'sort' ? vSortSheet() : state.sheet === 'del' ? vDeleteSheet() : ''}
+  ${sheet && !selecting ? vAddSheet() : ''}`;
 }
+
+/* ================= THE SHELF ================= */
+function vShelf() {
+  const list = shelved();
+  const selecting = !!state.sel;
+  return `
+  ${selecting ? selBar() : `
+  <div class="pad row gap12" style="padding-top:calc(22px + env(safe-area-inset-top))">
+    <a class="ibtn round chunk press" href="#/" aria-label="Back">${I.back}</a>
+    <h1 style="font-size:24px;color:var(--salmon)">The shelf</h1>
+  </div>`}
+  <div class="pad col gap12" style="margin-top:14px">
+    ${selecting ? '' : `<div class="note"><p style="font-weight:700">Recipes you've put away. They're hidden from your tabs, search and "What can I make?", but nothing is lost.</p></div>`}
+    ${list.length ? (selecting
+      ? `<div class="rlist" style="padding:0">${list.map(r => pickRow(r, 'Shelved ' + new Date(r.shelved).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))).join('')}</div>`
+      : `<div class="rlist" style="padding:0">${list.map(r => `
+        <div class="card ritem">
+          ${thumb(r, 'thumb')}
+          <a class="rinfo" href="#/r/${r.id}"><span class="rname">${esc(r.name || 'Untitled')}</span><span class="hint">Shelved ${esc(new Date(r.shelved).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))}${madeCount(r) ? ' · made ' + madeCount(r) + '×' : ''}</span></a>
+          <button class="pill sm" data-act="takeDown" data-id="${r.id}" style="border-color:var(--line);color:var(--ink);font-weight:800">Take down</button>
+        </div>`).join('')}</div>
+        <button data-act="selStart" data-v="shelf" class="hint" style="align-self:center;min-height:44px;text-decoration:underline">Select to take down or delete</button>`)
+      : '<p class="hint" style="text-align:center;margin-top:20px">Nothing on the shelf. Use Select in your recipes to put some away.</p>'}
+  </div>
+  ${selecting ? actBar() : ''}
+  ${state.sheet === 'del' ? vDeleteSheet() : ''}`;
+}
+async function setShelved(ids, val) {
+  for (const id of ids) { const r = byId(id); if (r) { r.shelved = val || 0; await saveRecipe(r); } }
+}
+let undoT = 0, undoFn = null;
+function undoBar(msg, fn) {
+  const u = document.getElementById('undo');
+  document.getElementById('undoMsg').textContent = msg;
+  undoFn = fn;
+  u.classList.add('show');
+  clearTimeout(undoT);
+  undoT = setTimeout(() => { u.classList.remove('show'); undoFn = null; }, 6000);
+}
+document.getElementById('undoBtn').addEventListener('click', async () => {
+  const fn = undoFn; undoFn = null;
+  document.getElementById('undo').classList.remove('show');
+  if (fn) { await fn(); rerenderKeepScroll(); }
+});
+function hideUndo() { clearTimeout(undoT); undoFn = null; document.getElementById('undo').classList.remove('show'); }
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+
 function vAddSheet() {
   return `
   <a class="sheetbg" href="#/" aria-label="Close"></a>
@@ -316,7 +478,7 @@ function vRecipe(id) {
   </div>
   <article class="arch">
     ${r.photo ? `<img class="hero" src="${urlFor(r.photo)}" alt="Photo of ${esc(r.name)}">` : `<div style="margin-top:-22px">${doodle(r, 150, 'Doodle of ' + (r.name || 'this dish'))}</div>`}
-    <div class="row gap6" style="flex-wrap:wrap;justify-content:center">${sourceChip(r)}${statusChip(r)}${r.fav ? '<span class="chip c-fav">Favorite</span>' : ''}</div>
+    <div class="row gap6" style="flex-wrap:wrap;justify-content:center">${sourceChip(r)}${statusChip(r)}${r.fav ? '<span class="chip c-fav">Favorite</span>' : ''}${r.shelved ? '<span class="chip c-plain">On the shelf</span>' : ''}</div>
     <h1 class="rtitle">${esc(r.name || 'Untitled')}</h1>
     ${meta.length ? `<div class="meta">${meta.map(m => `<span>${esc(m)}</span>`).join('')}</div>` : ''}
     ${(r.tips || []).length ? `<div class="note" style="align-self:stretch;margin-top:8px"><h3>${(r.source || {}).type === 'family' && r.source.who ? esc(r.source.who) + "'s tips" : 'Tips'}</h3>${r.tips.map(t => `<p>${esc(t)}</p>`).join('')}</div>` : ''}
@@ -330,7 +492,11 @@ function vRecipe(id) {
     ${link ? `<a class="btn plain chunk press small" style="align-self:stretch;margin-top:6px" href="${esc(link)}" target="_blank" rel="noopener">${I.link} Open the original</a>` : ''}
     <div class="sec"><h2>Made it log</h2><a class="pill on press" href="#/done/${r.id}" style="text-decoration:none">+ I made this</a></div>
     ${made ? `<div class="logl">${r.log.map(l => `<div class="li"><span class="d">${esc(niceDate(l.date))}</span><span>${esc(l.note || 'No note')}</span></div>`).join('')}</div>` : '<p class="hint" style="align-self:stretch">Not made yet.</p>'}
-    <button data-act="delRecipe" data-id="${r.id}" class="row gap6" style="margin:22px 0 10px;color:var(--soft);font-size:13.5px;font-weight:800;min-height:44px">${I.trash} Delete recipe</button>
+    <div class="row gap8" style="margin:22px 0 10px;flex-wrap:wrap;justify-content:center">
+      ${r.shelved ? `<button data-act="takeDown" data-id="${r.id}" class="pill" style="border-color:var(--line);color:var(--ink);font-weight:800">Take off the shelf</button>`
+        : `<button data-act="shelveOne" data-id="${r.id}" class="pill" style="background:var(--butter);border-color:var(--line);color:var(--ink);font-weight:800">${I.shelf} Put on shelf</button>`}
+      <button data-act="delRecipe" data-id="${r.id}" class="pill">${I.trash} Delete</button>
+    </div>
   </article>
   <a class="big chunk press" href="#/cook/${r.id}">${I.chef} Start cooking</a>`;
 }
@@ -576,7 +742,7 @@ function fridgeResults() {
   const have = settings.fridge.map(h => keyWords(h)).filter(k => k.length);
   if (!have.length) return [];
   const out = [];
-  recipes.forEach(r => {
+  active().forEach(r => {
     const ings = (r.ingredients || []).filter(g => g.name && !STAPLES.test(g.name.trim()));
     if (!ings.length) return;
     const got = [], need = [];
@@ -644,6 +810,11 @@ function vSettings() {
     <section class="box col gap6">
       <h2 style="font-size:18px">Comfort</h2>
       <label class="switch"><span>Little animations (button press, fades)</span><input type="checkbox" data-set="motion" ${settings.motion ? 'checked' : ''}></label>
+    </section>
+    <section class="box col gap8">
+      <h2 style="font-size:18px">The shelf</h2>
+      <p class="hint">${shelved().length ? plural(shelved().length, 'recipe') + ' put away.' : 'Nothing put away right now.'} Shelved recipes are hidden but still in your backups.</p>
+      <a class="pill" href="#/shelf" style="align-self:flex-start;text-decoration:none;border-color:var(--line);color:var(--ink);font-weight:800">${I.shelf} Open the shelf</a>
     </section>
     <section class="box col gap8">
       <h2 style="font-size:18px">Storage</h2>
@@ -725,6 +896,44 @@ function samples() {
 
 /* ================= EVENTS ================= */
 const actions = {
+  sortOpen() { hideUndo(); state.sheet = 'sort'; rerenderKeepScroll(); },
+  sort(b) { settings.sort = b.dataset.v; saveSettings(); state.sheet = null; rerenderKeepScroll(); },
+  closeSheet() { state.sheet = null; rerenderKeepScroll(); },
+  selStart(b) { hideUndo(); state.sel = new Set(); state.selCtx = b.dataset.v || 'lib'; state.sheet = null; rerenderKeepScroll(); },
+  selCancel() { state.sel = null; state.sheet = null; rerenderKeepScroll(); },
+  pick(b) { const id = b.dataset.id; if (state.sel.has(id)) state.sel.delete(id); else state.sel.add(id); rerenderKeepScroll(); },
+  selAll() {
+    const pool = (state.selCtx === 'shelf' ? shelved() : filtered()).map(r => r.id);
+    if (pool.length && pool.every(id => state.sel.has(id))) pool.forEach(id => state.sel.delete(id)); else pool.forEach(id => state.sel.add(id));
+    rerenderKeepScroll();
+  },
+  async shelveSel() {
+    const ids = [...state.sel]; if (!ids.length) return;
+    await setShelved(ids, Date.now());
+    state.sel = null; state.sheet = null; rerenderKeepScroll();
+    undoBar(plural(ids.length, 'recipe') + ' put on the shelf', () => setShelved(ids, 0));
+  },
+  async unshelveSel() {
+    const ids = [...state.sel]; if (!ids.length) return;
+    const was = ids.map(id => (byId(id) || {}).shelved || Date.now());
+    await setShelved(ids, 0);
+    state.sel = null; rerenderKeepScroll();
+    undoBar(plural(ids.length, 'recipe') + ' back in your recipes', async () => { for (let i = 0; i < ids.length; i++) await setShelved([ids[i]], was[i]); });
+  },
+  askDelete() { hideUndo(); if (!state.sel || !state.sel.size) return; state.sheet = 'del'; rerenderKeepScroll(); },
+  async doDelete() {
+    const gone = [...state.sel].map(byId).filter(Boolean);
+    for (const r of gone) await DB.del(r.id);
+    const ids = new Set(gone.map(r => r.id));
+    recipes = recipes.filter(r => !ids.has(r.id));
+    state.sel = null; state.sheet = null; rerenderKeepScroll();
+    undoBar('Deleted ' + plural(gone.length, 'recipe'), async () => { for (const r of gone) { await DB.put(r); recipes.push(r); } });
+  },
+  async takeDown(b) { await setShelved([b.dataset.id], 0); rerenderKeepScroll(); toast('Back in your recipes'); },
+  async shelveOne(b) {
+    const id = b.dataset.id; await setShelved([id], Date.now());
+    go('#/'); undoBar('Put on the shelf', () => setShelved([id], 0));
+  },
   tab(b) { settings.tab = b.dataset.v; state.q = ''; saveSettings(); render(); },
   view(b) { settings.view = b.dataset.v; saveSettings(); render(); },
   units(b) { settings.units = b.dataset.v; saveSettings(); rerenderKeepScroll(); },
@@ -842,7 +1051,7 @@ app.addEventListener('input', e => {
 });
 app.addEventListener('change', e => {
   const t = e.target;
-  if (t.dataset.set) { settings[t.dataset.set] = t.checked; saveSettings(); applyMotion(); }
+  if (t.dataset.set) { settings[t.dataset.set] = t.checked; saveSettings(); applyMotion(); if (t.dataset.set === 'favTop') rerenderKeepScroll(); }
   if (t.dataset.chk) cookChecks[t.dataset.chk] = t.checked;
 });
 app.addEventListener('keydown', e => {

@@ -10,6 +10,9 @@ My personal cooking + baking recipe app. Works offline, installs to the home scr
 - **Cooking mode**: big text, one step at a time, ingredients for that step, screen stays on
 - **Made it log** with a note for next time
 - **What can I make?** search by what's in the fridge
+- **Sort** by recently added, A to Z, most made, made recently, not made in a while, or quickest
+- **Select** several recipes to put on the shelf or delete, with Undo
+- **The shelf**: hide recipes without losing them; take them down any time
 - **Grams ↔ cups** for common baking ingredients
 - **Backup / restore** to a file (Drive, email, or Downloads), with a weekly reminder
 
